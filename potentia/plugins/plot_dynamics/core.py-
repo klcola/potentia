@@ -1,0 +1,263 @@
+"""
+Core plotting functions for plot_dynamics plugin.
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize, LogNorm
+from matplotlib.cm import ScalarMappable
+from matplotlib.patches import Patch
+import matplotlib as mpl
+from scipy.interpolate import griddata
+import pandas as pd
+import warnings
+
+# Optional: use seaborn for better default styles
+try:
+    import seaborn as sns
+    sns.set_style('white')
+    sns.set_context('paper')
+except ImportError:
+    pass
+
+
+def plot_dynamics(ax, Y, V, U, color_values, color_is_categorical, elements, args):
+    """
+    Orchestrate the drawing of selected elements in the correct order.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        The axes to draw on.
+    Y : ndarray of shape (n_cells, 2)
+        Embedding coordinates.
+    V : ndarray of shape (n_cells, 2) or None
+        Vector field in embedding space.
+    U : ndarray of shape (n_cells,) or None
+        Potential values.
+    color_values : ndarray or Series or None
+        Values used to color scatter points.
+    color_is_categorical : bool
+        Whether color_values are categorical.
+    elements : list of str
+        List of elements to draw.
+    args : argparse.Namespace
+        Parsed arguments containing all plotting parameters.
+
+    Returns
+    -------
+    cbar_mappable : ScalarMappable or None
+        Mappable for colorbar (if continuous coloring was used).
+    legend_handles : list or None
+        Handles for legend (if categorical coloring was used).
+    """
+    # Determine plot bounds (used for all grid-based operations)
+    x_min, x_max = Y[:,0].min(), Y[:,0].max()
+    y_min, y_max = Y[:,1].min(), Y[:,1].max()
+    # Add small margins (5%)
+    margin_x = (x_max - x_min) * 0.05
+    margin_y = (y_max - y_min) * 0.05
+    bounds = (x_min - margin_x, x_max + margin_x,
+              y_min - margin_y, y_max + margin_y)
+
+    # Precompute grids for interpolation if needed
+    grid_data = {}  # cache grids for each resolution
+
+    # We'll collect colorbar mappable and legend handles
+    cbar_mappable = None
+    legend_handles = None
+
+    # Draw elements in order: heatmap, contours, scatter, stream, arrows
+    # (scatter is placed before stream/arrows so it serves as background)
+
+    # --- Heatmap ---
+    if 'heatmap' in elements:
+        if U is None and args.heatmap_field == 'potential':
+            raise ValueError("Potential data required for heatmap (--heatmap-field potential)")
+        if args.heatmap_field == 'vector_magnitude' and V is None:
+            raise ValueError("Vector field required for heatmap of vector magnitude")
+        # Determine field to plot
+        if args.heatmap_field == 'potential':
+            field = U
+        else:  # vector_magnitude
+            field = np.linalg.norm(V, axis=1)
+        # Interpolate to grid
+        grid_res = args.heatmap_grid_res
+        if grid_res not in grid_data:
+            grid_data[grid_res] = _make_grid(bounds, grid_res)
+        XI, YI = grid_data[grid_res]
+        ZI = griddata(Y, field, (XI, YI), method='cubic', fill_value=np.nan)
+        # Mask NaNs (regions without data)
+        ZI = np.ma.masked_invalid(ZI)
+        # Plot
+        im = ax.pcolormesh(XI, YI, ZI, shading='auto',
+                           cmap=args.heatmap_colormap,
+                           alpha=args.heatmap_alpha,
+                           rasterized=True)
+        # For colorbar, store mappable (but scatter may also create one)
+        # We'll keep the last one; later we decide which to show.
+        cbar_mappable = im
+
+    # --- Contours ---
+    if 'contours' in elements:
+        if U is None:
+            raise ValueError("Potential data required for contours")
+        grid_res = args.contour_grid_res
+        if grid_res not in grid_data:
+            grid_data[grid_res] = _make_grid(bounds, grid_res)
+        XI, YI = grid_data[grid_res]
+        ZI = griddata(Y, U, (XI, YI), method='cubic', fill_value=np.nan)
+        ZI = np.ma.masked_invalid(ZI)
+        if args.contour_fill:
+            cont = ax.contourf(XI, YI, ZI, levels=args.contour_levels,
+                               cmap=args.contour_colormap,
+                               alpha=args.contour_alpha,
+                               linewidths=args.contour_linewidths)
+        else:
+            cont = ax.contour(XI, YI, ZI, levels=args.contour_levels,
+                              cmap=args.contour_colormap,
+                              alpha=args.contour_alpha,
+                              linewidths=args.contour_linewidths)
+        cbar_mappable = cont
+
+    # --- Scatter ---
+    if 'scatter' in elements:
+        if color_values is None:
+            # Uniform color (gray)
+            sc = ax.scatter(Y[:,0], Y[:,1],
+                            s=args.scatter_size,
+                            c='gray',
+                            alpha=args.scatter_alpha,
+                            edgecolor=args.scatter_edgecolor,
+                            rasterized=args.scatter_rasterized)
+        elif color_is_categorical:
+            # Convert categorical to codes, build colormap
+            codes, uniques = pd.factorize(color_values)
+            n_cats = len(uniques)
+            # Get colormap from palette name
+            cmap = plt.get_cmap(args.scatter_categorical_palette, n_cats)
+            colors = cmap(codes)
+            sc = ax.scatter(Y[:,0], Y[:,1],
+                            s=args.scatter_size,
+                            c=colors,
+                            alpha=args.scatter_alpha,
+                            edgecolor=args.scatter_edgecolor,
+                            rasterized=args.scatter_rasterized)
+            # Create legend handles
+            legend_handles = [Patch(color=cmap(i), label=uniques[i]) for i in range(n_cats)]
+        else:
+            # Continuous
+            sc = ax.scatter(Y[:,0], Y[:,1],
+                            s=args.scatter_size,
+                            c=color_values,
+                            cmap=args.scatter_colormap,
+                            alpha=args.scatter_alpha,
+                            edgecolor=args.scatter_edgecolor,
+                            rasterized=args.scatter_rasterized)
+            cbar_mappable = sc
+
+    # --- Streamlines ---
+    if 'stream' in elements:
+        if V is None:
+            raise ValueError("Vector field required for streamlines")
+        grid_res = args.stream_grid_res
+        if grid_res not in grid_data:
+            grid_data[grid_res] = _make_grid(bounds, grid_res)
+        XI, YI = grid_data[grid_res]
+        # Interpolate vector components
+        Vx = V[:,0]
+        Vy = V[:,1]
+        Vxi = griddata(Y, Vx, (XI, YI), method='cubic', fill_value=0)
+        Vyi = griddata(Y, Vy, (XI, YI), method='cubic', fill_value=0)
+        # Compute magnitude for coloring if needed
+        if args.stream_color == 'magnitude':
+            mag = np.sqrt(Vxi**2 + Vyi**2)
+            # Normalize for coloring (use a colormap)
+            norm = Normalize(vmin=mag.min(), vmax=mag.max())
+            # streamplot does not directly support colormap based on magnitude at each point.
+            # One trick: draw streamlines with uniform color, then overlay colored dots, or use LineCollection.
+            # Simpler: use uniform color and add a note. We'll implement magnitude coloring as a variation:
+            # We'll create a LineCollection with colors based on magnitude.
+            # But for simplicity, we'll use uniform color and suggest using arrows for magnitude.
+            # Alternatively, we can use `ax.streamplot` with `color` argument if we pass an array.
+            # `streamplot` accepts a 2D array for color; we can pass mag.
+            # That works.
+            stream = ax.streamplot(XI, YI, Vxi, Vyi,
+                                   color=mag,
+                                   cmap='viridis',
+                                   density=args.stream_density,
+                                   linewidth=args.stream_linewidth,
+                                   arrowsize=args.stream_arrowsize,
+                                   arrowstyle='->')
+            # stream returns a StreamplotSet; we can get the lines for colorbar?
+            # Actually, the lines are not a ScalarMappable. We can add a colorbar manually by creating a mappable.
+            # For simplicity, we'll skip colorbar for magnitude-colored streamlines.
+            # We'll create a ScalarMappable and add it later.
+            sm = ScalarMappable(norm=norm, cmap='viridis')
+            sm.set_array([])
+            cbar_mappable = sm
+        else:
+            # Uniform color
+            stream = ax.streamplot(XI, YI, Vxi, Vyi,
+                                   color=args.stream_color,
+                                   density=args.stream_density,
+                                   linewidth=args.stream_linewidth,
+                                   arrowsize=args.stream_arrowsize,
+                                   arrowstyle='->')
+        # streamplot returns a StreamplotSet, but we don't need to capture.
+
+    # --- Arrows ---
+    if 'arrows' in elements:
+        if V is None:
+            raise ValueError("Vector field required for arrows")
+        # Subsample arrows
+        if args.arrow_subsample and args.arrow_subsample < Y.shape[0]:
+            rng = np.random.default_rng(42)
+            idx = rng.choice(Y.shape[0], args.arrow_subsample, replace=False)
+            Y_arrow = Y[idx]
+            V_arrow = V[idx]
+        else:
+            Y_arrow = Y
+            V_arrow = V
+        # Determine color
+        if args.arrow_color == 'magnitude':
+            mag = np.linalg.norm(V_arrow, axis=1)
+            # Use colormap to map magnitude
+            q = ax.quiver(Y_arrow[:,0], Y_arrow[:,1],
+                          V_arrow[:,0], V_arrow[:,1],
+                          mag,
+                          cmap='viridis',
+                          scale=args.arrow_scale,
+                          width=args.arrow_width,
+                          alpha=args.arrow_alpha)
+            cbar_mappable = q
+        else:
+            q = ax.quiver(Y_arrow[:,0], Y_arrow[:,1],
+                          V_arrow[:,0], V_arrow[:,1],
+                          color=args.arrow_color,
+                          scale=args.arrow_scale,
+                          width=args.arrow_width,
+                          alpha=args.arrow_alpha)
+
+    # Return the last mappable and legend handles for figure-level colorbar/legend
+    return cbar_mappable, legend_handles
+
+
+def _make_grid(bounds, res):
+    """
+    Create a 2D meshgrid within bounds.
+    """
+    x_min, x_max, y_min, y_max = bounds
+    xi = np.linspace(x_min, x_max, res)
+    yi = np.linspace(y_min, y_max, res)
+    return np.meshgrid(xi, yi)
+
+
+# Additional helper (if needed)
+def _interpolate_to_grid(Y, values, bounds, res, method='cubic', fill_value=np.nan):
+    """
+    Interpolate scattered values to a regular grid.
+    """
+    XI, YI = _make_grid(bounds, res)
+    ZI = griddata(Y, values, (XI, YI), method=method, fill_value=fill_value)
+    return XI, YI, ZI
